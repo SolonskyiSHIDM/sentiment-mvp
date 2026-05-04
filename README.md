@@ -21,6 +21,7 @@ Columns required: `text`, `target` (`positive` / `negative`).
 
 ## Ingest into SQLite + train the model
 ```bash
+$env:PYTHONPATH = (Get-Location).Path
 python scripts/ingest_and_train.py
 ```
 
@@ -36,11 +37,12 @@ uvicorn app.api.main:app --reload
 
 Test:
 ```bash
-curl -X POST http://127.0.0.1:8000/predict -H "Content-Type: application/json" -d "{\"text\":\"Дуже сподобалось, швидка доставка\"}"
+python scripts/test_api.py
 ```
 
 ## Run the UI
 ```bash
+$env:PYTHONPATH = (Get-Location).Path
 streamlit run app/ui/streamlit_app.py
 ```
 
