@@ -1,7 +1,7 @@
-import json
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict
 
+import json
 import joblib
 import pandas as pd
 from sklearn.model_selection import train_test_split
@@ -17,6 +17,7 @@ MODELS_DIR.mkdir(exist_ok=True)
 
 MODEL_PATH = MODELS_DIR / "sentiment.joblib"
 METRICS_PATH = MODELS_DIR / "metrics.json"
+ERRORS_PATH = MODELS_DIR / "errors.csv"
 
 def build_model() -> Pipeline:
     return Pipeline([
@@ -24,33 +25,48 @@ def build_model() -> Pipeline:
         ("clf", LinearSVC(class_weight="balanced"))
     ])
 
-def prepare_xy(df: pd.DataFrame) -> Tuple[list, list]:
-    x = df["text"].astype(str).map(clean_text).tolist()
-    y = df["target"].astype(str).tolist()
-    return x, y
-
 def train_from_csv(csv_path: Path, test_size: float = 0.2, seed: int = 42) -> Dict:
     df = pd.read_csv(csv_path)
     if not {"text", "target"}.issubset(df.columns):
         raise ValueError(f"CSV must contain columns: text, target. Found: {list(df.columns)}")
 
-    X, y = prepare_xy(df)
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=test_size, random_state=seed, stratify=y
+    # делаем таблицу с raw/clean, чтобы потом сохранять ошибки
+    data = pd.DataFrame({
+        "text_raw": df["text"].astype(str),
+        "text_clean": df["text"].astype(str).map(clean_text),
+        "target": df["target"].astype(str),
+    })
+
+    train_df, test_df = train_test_split(
+        data, test_size=test_size, random_state=seed, stratify=data["target"]
     )
 
     model = build_model()
-    model.fit(X_train, y_train)
-    pred = model.predict(X_test)
+    model.fit(train_df["text_clean"], train_df["target"])
+
+    pred = model.predict(test_df["text_clean"])
+    scores = model.decision_function(test_df["text_clean"])
+    abs_scores = pd.Series(scores).abs().to_numpy()
+
+    # сохраняем ошибки
+    err_df = test_df.copy()
+    err_df["pred"] = pred
+    err_df["score"] = scores
+    err_df["abs_score"] = abs_scores
+    err_df["is_error"] = (err_df["pred"] != err_df["target"])
+    (err_df[err_df["is_error"]]
+        .sort_values("abs_score", ascending=False)
+        .to_csv(ERRORS_PATH, index=False, encoding="utf-8"))
 
     metrics = {
-        "n_total": len(df),
-        "test_size": test_size,
-        "accuracy": float(accuracy_score(y_test, pred)),
-        "f1_macro": float(f1_score(y_test, pred, average="macro")),
+        "n_total": int(len(data)),
+        "test_size": float(test_size),
+        "accuracy": float(accuracy_score(test_df["target"], pred)),
+        "f1_macro": float(f1_score(test_df["target"], pred, average="macro")),
         "confusion_matrix_labels": ["negative", "positive"],
-        "confusion_matrix": confusion_matrix(y_test, pred, labels=["negative", "positive"]).tolist(),
-        "report": classification_report(y_test, pred, digits=4, output_dict=True),
+        "confusion_matrix": confusion_matrix(test_df["target"], pred, labels=["negative", "positive"]).tolist(),
+        "report": classification_report(test_df["target"], pred, digits=4, output_dict=True),
+        "errors_csv": str(ERRORS_PATH.name),
     }
 
     joblib.dump(model, MODEL_PATH)
