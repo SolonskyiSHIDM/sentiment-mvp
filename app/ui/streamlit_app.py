@@ -86,6 +86,14 @@ def get_active_model_name(registry: dict | None = None) -> str:
         return registry["best_model"]
     return "char_svm"
 
+@st.cache_data(show_spinner=False)
+def load_cv_registry(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+@st.cache_resource(show_spinner=False)
+def load_joblib_model(path: Path):
+    return joblib.load(path)
+
 def model_files_from_registry(registry: dict, model_name: str) -> tuple[Path, Path]:
     """Return (metrics_path, errors_path) for a model."""
     for m in registry.get("models", []):
@@ -95,18 +103,6 @@ def model_files_from_registry(registry: dict, model_name: str) -> tuple[Path, Pa
     # fallback (если вдруг registry не содержит)
     return (ROOT / "models" / f"metrics_{model_name}.json",
             ROOT / "models" / f"errors_{model_name}.csv")
-
-@st.cache_data(show_spinner=False)
-def load_registry(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8"))
-
-@st.cache_data(show_spinner=False)
-def load_cv_registry(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8"))
-
-@st.cache_resource(show_spinner=False)
-def load_joblib_model(path: Path):
-    return joblib.load(path)
 
 @st.cache_data(show_spinner=False)
 def get_holdout_split(seed: int, test_size: float):
@@ -214,6 +210,15 @@ with tab1:
     if "predict_text" not in st.session_state:
         st.session_state["predict_text"] = ""
 
+    active_model = None
+    active_metrics_path = None
+    active_errors_path = None
+
+    if REGISTRY_PATH.exists():
+        reg = load_registry(REGISTRY_PATH)
+        active_model = get_active_model_name(reg)
+        active_metrics_path, active_errors_path = model_files_from_registry(reg, active_model)
+
     with left:
         with st.container(border=True):
             st.session_state["predict_text"] = st.text_area(
@@ -237,8 +242,8 @@ with tab1:
                     st.warning("Dataset not found at data/review-data.csv")
 
             if use_error:
-                if ERRORS_PATH.exists():
-                    err = load_errors(ERRORS_PATH)
+                if active_errors_path and active_errors_path.exists():
+                    err = pd.read_csv(active_errors_path)
                     st.session_state["predict_text"] = str(err.sample(1)["text_raw"].iloc[0])
                     st.rerun()
                 else:
@@ -247,19 +252,17 @@ with tab1:
             with st.expander("Show cleaned text"):
                 st.write(clean_text(st.session_state["predict_text"]))
 
-            st.markdown('</div>', unsafe_allow_html=True)
-
     with right:
         with st.container(border=True):
             st.markdown("### Result")
 
             # show quick model info if exists
-            if METRICS_PATH.exists():
-                m = load_metrics(METRICS_PATH)
+            if active_metrics_path and active_metrics_path.exists():
+                m = load_metrics(active_metrics_path)
                 m1, m2 = st.columns(2)
                 m1.metric("Accuracy", f"{m.get('accuracy', 0):.4f}")
                 m2.metric("Macro F1", f"{m.get('f1_macro', 0):.4f}")
-                st.caption("Confidence is pseudo-probability for LinearSVC (based on decision score).")
+                st.caption(f"Active model: {active_model}")
 
             if analyze:
                 try:
@@ -277,10 +280,16 @@ with tab1:
                 except Exception as e:
                     st.error(f"Prediction failed: {e}")
 
-            st.markdown('</div>', unsafe_allow_html=True)
-
 # ===================== Dataset audit =====================
 with tab2:
+    uploaded = st.file_uploader("Upload CSV dataset", type=["csv"])
+    if uploaded is not None:
+        DATA_PATH.parent.mkdir(exist_ok=True)
+        DATA_PATH.write_bytes(uploaded.getvalue())
+        st.success(f"Saved dataset to: {DATA_PATH}")
+        st.cache_data.clear()
+        st.rerun()
+
     st.subheader("Dataset audit")
     with st.expander("Dataset settings (mapping)"):
         if not DATA_PATH.exists():
