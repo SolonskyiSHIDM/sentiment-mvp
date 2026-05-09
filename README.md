@@ -42,10 +42,15 @@ python scripts/test_api.py
 
 ## Run the UI
 ```bash
-$env:PYTHONPATH = (Get-Location).Path
 streamlit run app/ui/streamlit_app.py
 ```
 
 Notes:
 - Cleaning removes website tail words `розгорнути/згорнути` (+ variants) and NBSP.
 - Baseline model: TF-IDF char n-grams (3–5) + Linear SVM (`class_weight=balanced`).
+
+
+## Dataset mapping (any binary-labeled text dataset)
+You can configure which CSV columns contain text/labels and how labels map to {positive, negative}.
+Edit `config/dataset.json` or use Streamlit: **Dataset audit → Dataset settings (mapping)**.
+After changing mapping, re-run training scripts.

@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+app/db/*.sqlite3
+models/*.joblib
+models/*.sqlite3
+data/*.csv

@@ -1,0 +1,13 @@
+{
+  "replace_nbsp": true,
+  "strip_html": true,
+  "remove_urls": true,
+  "remove_ui_tail_tokens": [
+    "розгорнути",
+    "згорнути",
+    "розгорнутим",
+    "згорнутим"
+  ],
+  "lowercase": false,
+  "normalize_whitespace": true
+}
