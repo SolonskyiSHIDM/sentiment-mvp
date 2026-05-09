@@ -7,7 +7,7 @@ import matplotlib.pyplot as plt
 import streamlit as st
 import joblib
 from sklearn.model_selection import train_test_split
-from sklearn.metrics import roc_curve, precision_recall_curve, auc
+from sklearn.metrics import roc_curve, precision_recall_curve, auc, ConfusionMatrixDisplay
 
 from app.ml.predict import load_model, predict_one
 from app.common.text_clean import clean_text
@@ -90,9 +90,11 @@ def model_files_from_registry(registry: dict, model_name: str) -> tuple[Path, Pa
     """Return (metrics_path, errors_path) for a model."""
     for m in registry.get("models", []):
         if m.get("name") == model_name:
-            return (ROOT / "models" / m["metrics_file"], ROOT / "models" / m["errors_file"])
+            return (ROOT / "models" / m["metrics_file"],
+                    ROOT / "models" / m["errors_file"])
     # fallback (если вдруг registry не содержит)
-    return (ROOT / "models" / f"metrics_{model_name}.json", ROOT / "models" / f"errors_{model_name}.csv")
+    return (ROOT / "models" / f"metrics_{model_name}.json",
+            ROOT / "models" / f"errors_{model_name}.csv")
 
 @st.cache_data(show_spinner=False)
 def load_registry(path: Path) -> dict:
@@ -173,18 +175,31 @@ def word_count_bins(series: pd.Series) -> pd.Series:
 
 def show_confusion_matrix(cm: np.ndarray, labels: list[str]) -> None:
     fig, ax = plt.subplots(figsize=(4.2, 3.8), dpi=120)
-    ax.imshow(cm)
-    ax.set_xticks([0, 1])
-    ax.set_yticks([0, 1])
-    ax.set_xticklabels(labels)
-    ax.set_yticklabels(labels)
-    ax.set_xlabel("Predicted")
-    ax.set_ylabel("True")
 
-    for (i, j), v in np.ndenumerate(cm):
-        ax.text(j, i, str(int(v)), ha="center", va="center", fontsize=11)
+    disp = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=labels)
+    disp.plot(ax=ax, colorbar=False)
 
+    fig.tight_layout()
     st.pyplot(fig)
+    plt.close(fig)
+
+def make_confusion_matrix_fig(cm: np.ndarray, labels: list[str], small: bool = True):
+    # small=True — для side-by-side
+    figsize = (3.2, 2.9) if small else (4.6, 4.0)
+    dpi = 140 if small else 120
+
+    fig, ax = plt.subplots(figsize=figsize, dpi=dpi)
+
+    disp = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=labels)
+    disp.plot(ax=ax, colorbar=False, values_format="d")
+
+    # уберём лишний заголовок и сделаем подписи компактнее
+    ax.set_title("")
+    ax.tick_params(axis="x", labelrotation=0)
+    ax.tick_params(axis="both", labelsize=9)
+
+    fig.tight_layout()
+    return fig
 
 # ---------- tabs ----------
 tab1, tab2, tab3, tab4 = st.tabs(["Predict", "Dataset audit", "Model quality", "Model comparison"])
@@ -200,69 +215,69 @@ with tab1:
         st.session_state["predict_text"] = ""
 
     with left:
-        st.markdown('<div class="card">', unsafe_allow_html=True)
-        st.session_state["predict_text"] = st.text_area(
-            "Review text",
-            value=st.session_state["predict_text"],
-            height=220,
-            placeholder="Paste a review here…",
-        )
+        with st.container(border=True):
+            st.session_state["predict_text"] = st.text_area(
+                "Review text",
+                value=st.session_state["predict_text"],
+                height=220,
+                placeholder="Paste a review here…",
+            )
 
-        c1, c2, c3 = st.columns([1, 1, 1])
-        analyze = c1.button("Analyze", use_container_width=True)
-        use_sample = c2.button("Random sample", use_container_width=True)
-        use_error = c3.button("Random error", use_container_width=True)
+            c1, c2, c3 = st.columns([1, 1, 1])
+            analyze = c1.button("Analyze", use_container_width=True)
+            use_sample = c2.button("Random sample", use_container_width=True)
+            use_error = c3.button("Random error", use_container_width=True)
 
-        if use_sample:
-            if DATA_PATH.exists():
-                df = load_dataset_std(DATA_PATH, _cfg_mtime())
-                st.session_state["predict_text"] = str(df.sample(1)["text"].iloc[0])
-                st.rerun()
-            else:
-                st.warning("Dataset not found at data/review-data.csv")
+            if use_sample:
+                if DATA_PATH.exists():
+                    df = load_dataset_std(DATA_PATH, _cfg_mtime())
+                    st.session_state["predict_text"] = str(df.sample(1)["text"].iloc[0])
+                    st.rerun()
+                else:
+                    st.warning("Dataset not found at data/review-data.csv")
 
-        if use_error:
-            if ERRORS_PATH.exists():
-                err = load_errors(ERRORS_PATH)
-                st.session_state["predict_text"] = str(err.sample(1)["text_raw"].iloc[0])
-                st.rerun()
-            else:
-                st.warning("errors.csv not found yet. Re-run training to generate it.")
+            if use_error:
+                if ERRORS_PATH.exists():
+                    err = load_errors(ERRORS_PATH)
+                    st.session_state["predict_text"] = str(err.sample(1)["text_raw"].iloc[0])
+                    st.rerun()
+                else:
+                    st.warning("errors.csv not found yet. Re-run training to generate it.")
 
-        with st.expander("Show cleaned text"):
-            st.write(clean_text(st.session_state["predict_text"]))
+            with st.expander("Show cleaned text"):
+                st.write(clean_text(st.session_state["predict_text"]))
 
-        st.markdown('</div>', unsafe_allow_html=True)
+            st.markdown('</div>', unsafe_allow_html=True)
 
     with right:
-        st.markdown('<div class="card">', unsafe_allow_html=True)
-        st.markdown("### Result")
+        with st.container(border=True):
+            st.markdown("### Result")
 
-        # show quick model info if exists
-        if METRICS_PATH.exists():
-            m = load_metrics(METRICS_PATH)
-            m1, m2 = st.columns(2)
-            m1.metric("Accuracy", f"{m.get('accuracy', 0):.4f}")
-            m2.metric("Macro F1", f"{m.get('f1_macro', 0):.4f}")
-            st.caption("Confidence is pseudo-probability for LinearSVC (based on decision score).")
+            # show quick model info if exists
+            if METRICS_PATH.exists():
+                m = load_metrics(METRICS_PATH)
+                m1, m2 = st.columns(2)
+                m1.metric("Accuracy", f"{m.get('accuracy', 0):.4f}")
+                m2.metric("Macro F1", f"{m.get('f1_macro', 0):.4f}")
+                st.caption("Confidence is pseudo-probability for LinearSVC (based on decision score).")
 
-        if analyze:
-            try:
-                model = load_model()
-                out = predict_one(model, st.session_state["predict_text"])
+            if analyze:
+                try:
+                    model = load_model()
+                    out = predict_one(model, st.session_state["predict_text"])
 
-                st.metric("Predicted label", out["label"])
-                st.metric("Confidence", f"{out['confidence']:.3f}")
-                st.metric("Score", f"{out['score']:.3f}")
-                st.progress(min(max(float(out["confidence"]), 0.0), 1.0))
+                    st.metric("Predicted label", out["label"])
+                    st.metric("Confidence", f"{out['confidence']:.3f}")
+                    st.metric("Score", f"{out['score']:.3f}")
+                    st.progress(min(max(float(out["confidence"]), 0.0), 1.0))
 
-                with st.expander("Raw JSON"):
-                    st.json(out)
+                    with st.expander("Raw JSON"):
+                        st.json(out)
 
-            except Exception as e:
-                st.error(f"Prediction failed: {e}")
+                except Exception as e:
+                    st.error(f"Prediction failed: {e}")
 
-        st.markdown('</div>', unsafe_allow_html=True)
+            st.markdown('</div>', unsafe_allow_html=True)
 
 # ===================== Dataset audit =====================
 with tab2:
@@ -489,30 +504,25 @@ with tab4:
                 if selected:
                     st.markdown("#### Confusion matrices (side-by-side)")
                     cols = st.columns(len(selected))
+
                     for i, name in enumerate(selected):
                         row = next(m for m in models if m["name"] == name)
                         metrics_path = ROOT / "models" / row["metrics_file"]
-                        if metrics_path.exists():
+
+                        with cols[i]:
+                            st.caption(name)
+
+                            if not metrics_path.exists():
+                                st.warning(f"No metrics for {name}")
+                                continue
+
                             met = json.loads(metrics_path.read_text(encoding="utf-8"))
                             cm = np.array(met.get("confusion_matrix", [[0, 0], [0, 0]]))
                             labels = met.get("confusion_matrix_labels", ["negative", "positive"])
-                            with cols[i]:
-                                st.caption(name)
-                                # компактная матрица
-                                fig, ax = plt.subplots(figsize=(3.2, 2.9), dpi=120)
-                                ax.imshow(cm)
-                                ax.set_xticks([0, 1]);
-                                ax.set_yticks([0, 1])
-                                ax.set_xticklabels(labels, fontsize=9)
-                                ax.set_yticklabels(labels, fontsize=9)
-                                ax.set_xlabel("Pred", fontsize=9)
-                                ax.set_ylabel("True", fontsize=9)
-                                for (r, c), v in np.ndenumerate(cm):
-                                    ax.text(c, r, str(int(v)), ha="center", va="center", fontsize=10)
-                                st.pyplot(fig)
-                        else:
-                            with cols[i]:
-                                st.warning(f"No metrics for {name}")
+
+                            fig = make_confusion_matrix_fig(cm, labels, small=True)
+                            st.pyplot(fig)
+                            plt.close(fig)
 
                     # ROC/PR curves
                     st.markdown("#### ROC / PR curves (same holdout split)")
