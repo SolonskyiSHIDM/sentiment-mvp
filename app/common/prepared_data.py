@@ -67,12 +67,7 @@ def _compile_tail_regex(tokens: List[str]) -> re.Pattern:
     return re.compile(rf"(\s*(?i:{alts})\s*)+$")
 
 
-def clean_text_with_trace(
-    s: str,
-    cfg: Dict[str, Any],
-    tail_re: re.Pattern | None,
-) -> Tuple[str, List[str]]:
-    """Apply cleaning steps and return (clean_text, applied_rules)."""
+def clean_text_with_trace(s: str, cfg: Dict[str, Any], tail_re: re.Pattern | None) -> Tuple[str, List[str]]:
     rules: List[str] = []
     s = (s or "")
 
@@ -88,10 +83,27 @@ def clean_text_with_trace(
             rules.append("strip_html")
             s = s2
 
+    if cfg.get("decode_html_entities", True):
+        s2 = s
+        for _ in range(2):
+            t = html.unescape(s2)
+            if t == s2:
+                break
+            s2 = t
+        if s2 != s:
+            rules.append("decode_html_entities")
+            s = s2
+
     if cfg.get("remove_urls", True):
         s2 = _URL_RE.sub(" ", s)
         if s2 != s:
             rules.append("remove_urls")
+            s = s2
+
+    if cfg.get("remove_dates", False):
+        s2 = _DATE_RE.sub(" ", s)
+        if s2 != s:
+            rules.append("remove_dates")
             s = s2
 
     if tail_re is not None:
@@ -111,25 +123,6 @@ def clean_text_with_trace(
         if s2 != s:
             rules.append("normalize_whitespace")
             s = s2
-
-    if cfg.get("decode_html_entities", True):
-        s2 = s
-        for _ in range(2):
-            t = html.unescape(s2)
-            if t == s2:
-                break
-            s2 = t
-        if s2 != s:
-            rules.append("decode_html_entities")
-            s = s2
-
-        # NEW: remove dates (optional)
-    if cfg.get("remove_dates", False):
-        s2 = _DATE_RE.sub(" ", s)
-        if s2 != s:
-            rules.append("remove_dates")
-            s = s2
-
     else:
         s2 = s.strip()
         if s2 != s:

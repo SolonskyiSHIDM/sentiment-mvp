@@ -81,12 +81,19 @@ def _tail_re_cached(tokens_key: tuple[str, ...]) -> re.Pattern:
 
 
 def clean_text(s: str) -> str:
-    """Configurable text normalization for binary text classification datasets."""
     cfg = _load_cfg_cached(_cfg_mtime())
     s = (s or "")
 
     if cfg.get("replace_nbsp", True):
         s = s.replace("\xa0", " ")
+
+    # decode entities early (handles &quot;, &amp;quot;, &#39; etc.)
+    if cfg.get("decode_html_entities", True):
+        for _ in range(2):
+            s2 = html.unescape(s)
+            if s2 == s:
+                break
+            s = s2
 
     if cfg.get("strip_html", True):
         s = _HTML_RE.sub(" ", s)
@@ -94,11 +101,12 @@ def clean_text(s: str) -> str:
     if cfg.get("remove_urls", True):
         s = _URL_RE.sub(" ", s)
 
+    if cfg.get("remove_dates", False):
+        s = _DATE_RE.sub(" ", s)
+
     tail_tokens = cfg.get("remove_ui_tail_tokens", [])
     if tail_tokens:
-        key = tuple(
-            str(t).strip() for t in tail_tokens if t is not None and str(t).strip()
-        )
+        key = tuple(str(t).strip() for t in tail_tokens if t is not None and str(t).strip())
         if key:
             tail_re = _tail_re_cached(key)
             s = tail_re.sub("", s)
@@ -106,24 +114,10 @@ def clean_text(s: str) -> str:
     if cfg.get("lowercase", False):
         s = s.lower()
 
+    # final normalize at the end
     if cfg.get("normalize_whitespace", True):
         s = _WS_RE.sub(" ", s).strip()
     else:
         s = s.strip()
-
-    # decode HTML entities (&quot;, &amp;quot; etc.)
-    if cfg.get("decode_html_entities", True):
-        # иногда встречается двойное кодирование: &amp;quot;
-        for _ in range(2):
-            s2 = html.unescape(s)
-            if s2 == s:
-                break
-            s = s2
-
-    # remove dates (optional)
-    if cfg.get("remove_dates", False):
-        s2 = _DATE_RE.sub(" ", s)
-        if s2 != s:
-            s = s2
 
     return s

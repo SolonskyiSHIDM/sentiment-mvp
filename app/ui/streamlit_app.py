@@ -222,26 +222,37 @@ def _frag(s: str, n: int = 180) -> str:
 
 _WS_SPLIT = re.compile(r"(\s+)")  # сохраняем пробелы как токены
 
-def _dual_highlight_html(raw: str, clean: str, mode: str = "word") -> tuple[str, str]:
+_WS_VIS = {
+    " ": "␠",      # обычный пробел
+    "\t": "⇥",     # tab
+    "\n": "↵\n",   # перенос строки (сохраняем перенос)
+    "\xa0": "⍽",   # NBSP
+}
+
+def _visible_ws(s: str) -> str:
+    out = []
+    for ch in s:
+        out.append(_WS_VIS.get(ch, ch))
+    return "".join(out)
+
+def _is_whitespace_token(s: str) -> bool:
+    return bool(s) and all(ch.isspace() for ch in s)
+
+def _dual_highlight_html(raw: str, clean: str, mode: str = "token_ws") -> tuple[str, str]:
     """
     Returns (raw_html, clean_html).
 
-    mode:
-      - "word"     : split by words (fast, but whitespace changes are invisible)
-      - "char"     : per-character (shows whitespace, slow on long texts)
-      - "token_ws" : tokens with whitespace preserved (best for whitespace rules)
+    Colors:
+      - red   : tokens that exist only in RAW (deleted or replaced-out)
+      - green : tokens that exist only in CLEAN (inserted or replaced-in)
     """
     raw = str(raw or "")
     clean = str(clean or "")
 
-    if mode == "char":
-        a = list(raw)
-        b = list(clean)
-        joiner = ""
-    elif mode == "token_ws":
+    if mode == "token_ws":
         a = [t for t in _WS_SPLIT.split(raw) if t != ""]
         b = [t for t in _WS_SPLIT.split(clean) if t != ""]
-        joiner = ""  # уже включаем пробелы токенами
+        joiner = ""
     else:  # "word"
         a = raw.split()
         b = clean.split()
@@ -250,10 +261,12 @@ def _dual_highlight_html(raw: str, clean: str, mode: str = "word") -> tuple[str,
     sm = difflib.SequenceMatcher(a=a, b=b)
 
     def wrap_bg(text: str, color: str) -> str:
+        # делаем пробелы видимыми ТОЛЬКО внутри подсветки
+        t = _visible_ws(text) if _is_whitespace_token(text) or ("\xa0" in text) else text
         return (
             "<span style='background:{c}; padding:1px 2px; border-radius:3px;'>"
             "{t}</span>"
-        ).format(c=color, t=html.escape(text))
+        ).format(c=color, t=html.escape(t))
 
     raw_out: list[str] = []
     clean_out: list[str] = []
@@ -262,13 +275,17 @@ def _dual_highlight_html(raw: str, clean: str, mode: str = "word") -> tuple[str,
         if op == "equal":
             raw_out.extend(html.escape(x) for x in a[i1:i2])
             clean_out.extend(html.escape(x) for x in b[j1:j2])
+
         elif op == "delete":
-            raw_out.extend(wrap_bg(x, "#ffcccc") for x in a[i1:i2])     # deletions in RAW
+            raw_out.extend(wrap_bg(x, "#ffcccc") for x in a[i1:i2])
+
         elif op == "insert":
-            clean_out.extend(wrap_bg(x, "#ccffcc") for x in b[j1:j2])   # insertions in CLEAN
+            clean_out.extend(wrap_bg(x, "#ccffcc") for x in b[j1:j2])
+
         elif op == "replace":
-            raw_out.extend(wrap_bg(x, "#fff2cc") for x in a[i1:i2])     # replace in RAW
-            clean_out.extend(wrap_bg(x, "#fff2cc") for x in b[j1:j2])   # replace in CLEAN
+            # ключевая разница: replace показываем как red в RAW и green в CLEAN
+            raw_out.extend(wrap_bg(x, "#ffcccc") for x in a[i1:i2])
+            clean_out.extend(wrap_bg(x, "#ccffcc") for x in b[j1:j2])
 
     raw_html = joiner.join(raw_out)
     clean_html = joiner.join(clean_out)
@@ -733,7 +750,8 @@ with tab2:
                         value=8000, step=500
                     )
 
-                    mode = st.selectbox("Highlight mode", ["word", "char"], index=0)
+                    mode = st.selectbox("Highlight mode", ["token_ws", "word"], index=0)
+                    st.caption("token_ws shows whitespace/NBSP changes; word mode hides whitespace differences.")
 
                     if show_hl:
                         r0 = raw_txt if limit == 0 else raw_txt[:limit]
