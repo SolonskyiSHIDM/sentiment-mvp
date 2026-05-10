@@ -10,7 +10,12 @@ from typing import Any, Dict, List, Tuple
 
 import pandas as pd
 
-from app.common.dataset_io import DATASET_CONFIG_PATH, load_dataset_config, standardize_df
+from app.common.dataset_io import (
+    DATASET_CONFIG_PATH,
+    compute_dataset_base_sig,
+    label_overrides_path,
+    load_and_standardize_csv,
+)
 from app.common.text_clean import CLEANING_CONFIG_PATH, load_cleaning_config
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -35,12 +40,16 @@ def _md5_file(path: Path) -> str:
 
 
 def compute_dataset_sig(dataset_csv: Path, dataset_cfg_path: Path = DATASET_CONFIG_PATH) -> str:
-    """Signature for dataset + mapping config."""
-    cfg = load_dataset_config(dataset_cfg_path)  # auto-create if missing
-    cfg_bytes = json.dumps(cfg, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    ds_hash = _md5_file(dataset_csv)
-    cfg_hash = _md5_bytes(cfg_bytes)
-    return f"ds_{ds_hash[:12]}__map_{cfg_hash[:12]}"
+    """
+    Signature for prepared cache:
+      base_sig (csv + mapping) + overrides hash (if exists)
+    """
+    base_sig = compute_dataset_base_sig(dataset_csv, dataset_cfg_path)
+    ovr_path = label_overrides_path(dataset_csv, dataset_cfg_path)
+    if ovr_path.exists():
+        ovr_hash = _md5_file(ovr_path)
+        return f"{base_sig}__ovr_{ovr_hash[:12]}"
+    return f"{base_sig}__ovr_none"
 
 
 def compute_cleaning_sig(clean_cfg_path: Path = CLEANING_CONFIG_PATH) -> str:
@@ -159,9 +168,8 @@ def build_prepared_dataset(
     out_csv, out_report = prepared_paths(dataset_sig, cleaning_sig)
     out_csv.parent.mkdir(parents=True, exist_ok=True)
 
-    df_raw = pd.read_csv(dataset_csv)
-    ds_cfg = load_dataset_config(dataset_cfg_path)
-    df_std = standardize_df(df_raw, ds_cfg)  # columns: text, target
+    df_std, _ = load_and_standardize_csv(dataset_csv, dataset_cfg_path)
+    source_row_id = df_std["source_row_id"].astype(int).tolist()
 
     clean_cfg = load_cleaning_config(cleaning_cfg_path)
     tail_tokens = clean_cfg.get("remove_ui_tail_tokens", []) or []
@@ -193,6 +201,7 @@ def build_prepared_dataset(
             "target": target,
             "changed": changed,
             "applied_rules": applied_rules,
+            "source_row_id": source_row_id,
         }
     )
     df_out.to_csv(out_csv, index=False, encoding="utf-8")

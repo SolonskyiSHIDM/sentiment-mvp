@@ -15,7 +15,12 @@ from sklearn.metrics import roc_curve, precision_recall_curve, auc, ConfusionMat
 
 from app.ml.predict import load_model, predict_one
 from app.common.text_clean import clean_text, load_cleaning_config, save_cleaning_config, CLEANING_CONFIG_PATH
-from app.common.dataset_io import load_dataset_config, save_dataset_config, standardize_df
+from app.common.dataset_io import (
+    load_dataset_config,
+    save_dataset_config,
+    load_and_standardize_csv,
+    label_overrides_path,
+)
 from app.ml.workflows import run_train_all, run_cv_models, set_active_best_by_cv
 from app.common.prepared_data import (
     build_prepared_dataset,
@@ -71,12 +76,15 @@ def _cfg_mtime() -> float:
     except FileNotFoundError:
         return 0.0
 
+def _ovr_mtime() -> float:
+    p = label_overrides_path(DATA_PATH, DATASET_CONFIG_PATH)
+    return p.stat().st_mtime if p.exists() else -1.0
+
 
 @st.cache_data(show_spinner=False)
-def load_dataset_std(path: Path, cfg_mtime: float) -> pd.DataFrame:
-    df_raw = load_dataset_raw(path)
-    cfg = load_dataset_config(DATASET_CONFIG_PATH)
-    return standardize_df(df_raw, cfg)
+def load_dataset_std(path: Path, cfg_mtime: float, ovr_mtime: float) -> pd.DataFrame:
+    df_std, _cfg = load_and_standardize_csv(path, DATASET_CONFIG_PATH)
+    return df_std
 
 @st.cache_data(show_spinner=False)
 def load_metrics(path: Path) -> dict:
@@ -118,7 +126,7 @@ def model_files_from_registry(registry: dict, model_name: str) -> tuple[Path, Pa
 @st.cache_data(show_spinner=False)
 def get_holdout_split(seed: int, test_size: float):
     # делаем тот же тип разбиения, что в train_all_from_csv (stratify + seed)
-    df = load_dataset_std(DATA_PATH, _cfg_mtime())
+    df = load_dataset_std(DATA_PATH, _cfg_mtime(), _ovr_mtime())
     X = df["text"].astype(str).map(clean_text).tolist()
     y = df["target"].astype(str).tolist()
     X_train, X_test, y_train, y_test = train_test_split(
@@ -341,7 +349,7 @@ with tab1:
 
             if use_sample:
                 if DATA_PATH.exists():
-                    df = load_dataset_std(DATA_PATH, _cfg_mtime())
+                    df = load_dataset_std(DATA_PATH, _cfg_mtime(), _ovr_mtime())
                     st.session_state["predict_text"] = str(df.sample(1)["text"].iloc[0])
                     st.rerun()
                 else:
@@ -598,7 +606,7 @@ with tab2:
         st.info("Save dataset mapping to run standardized audit.")
         st.stop()
 
-    df = load_dataset_std(DATA_PATH, _cfg_mtime())
+    df = load_dataset_std(DATA_PATH, _cfg_mtime(), _ovr_mtime())
     if not {"text", "target"}.issubset(df.columns):
         st.warning("Standardized dataset must contain columns: text, target")
         st.stop()
@@ -855,8 +863,193 @@ with tab3:
                         view = view[(view["target"] == "negative") & (view["pred"] == "positive")]
 
                     view = view[view["abs_score"] >= min_abs].sort_values("abs_score", ascending=False)
-                    st.dataframe(view[["target", "pred", "abs_score", "text_raw"]].head(nrows),
-                                 use_container_width=True, height=420)
+                    q = view.head(nrows).reset_index(drop=True).copy()
+                    q["queue_pos"] = q.index + 1
+                    q["text_frag"] = q["text_raw"].astype(str).map(_frag)
+
+                    # таблица, которую видит пользователь
+                    st.dataframe(
+                        q[["queue_pos", "source_row_id", "target", "pred", "abs_score", "text_frag"]],
+                        height=360,
+                        use_container_width=True,
+                    )
+
+                    with st.expander("Label review / remap (dataset overrides)", expanded=False):
+                        # need source_row_id column (requires retrain via prepared pipeline)
+                        if "source_row_id" not in view.columns:
+                            st.warning("errors file has no source_row_id. Re-train using prepared pipeline first.")
+                        else:
+                            st.caption("Uses the SAME filtered queue as the table above (Filter / Min |score| / Rows).")
+
+                            # overrides path bound to dataset base sig (csv + mapping)
+                            ovr_path = label_overrides_path(DATA_PATH, DATASET_CONFIG_PATH)
+                            st.caption(f"Overrides file: {ovr_path}")
+
+                            if ovr_path.exists():
+                                try:
+                                    ovr_df = pd.read_csv(ovr_path)
+                                    st.caption(f"Current overrides: {len(ovr_df)}")
+                                except Exception:
+                                    st.caption("Current overrides: (failed to read)")
+                            else:
+                                st.caption("Current overrides: 0")
+
+                            # ---- build queue from the same `view` used in the table ----
+                            queue = view.head(nrows).reset_index(drop=True).copy()
+                            queue["queue_pos"] = queue.index + 1
+
+                            # ---- Show current overrides table (optional filter: only ids from current queue) ----
+                            if ovr_path.exists():
+                                try:
+                                    ovr_df = pd.read_csv(ovr_path)
+                                except Exception:
+                                    ovr_df = pd.DataFrame()
+                            else:
+                                ovr_df = pd.DataFrame()
+
+                            if not ovr_df.empty:
+                                st.markdown("#### Current overrides (list)")
+
+                                # normalize id column if present
+                                if "source_row_id" in ovr_df.columns:
+                                    ovr_df = ovr_df.copy()
+                                    ovr_df["source_row_id"] = pd.to_numeric(ovr_df["source_row_id"], errors="coerce")
+
+                                    only_from_queue = st.checkbox(
+                                        "Show only overrides for current Top-errors queue",
+                                        value=True,
+                                        key=f"ovr_only_queue_{selected}",
+                                    )
+
+                                    ovr_view = ovr_df.dropna(subset=["source_row_id"]).copy()
+                                    ovr_view["source_row_id"] = ovr_view["source_row_id"].astype(int)
+
+                                    if only_from_queue:
+                                        queue_ids = set(queue["source_row_id"].astype(int).tolist())
+                                        ovr_view = ovr_view[ovr_view["source_row_id"].isin(queue_ids)]
+
+                                    # pick useful columns if they exist
+                                    cols = [c for c in
+                                            ["source_row_id", "old_target", "new_target", "note", "model", "abs_score"]
+                                            if c in ovr_view.columns]
+                                    if not cols:
+                                        cols = list(ovr_view.columns)
+
+                                    # sort nicely
+                                    if "abs_score" in ovr_view.columns:
+                                        ovr_view = ovr_view.sort_values("abs_score", ascending=False)
+
+                                    # limit rows to keep UI fast
+                                    max_show = st.slider("Rows to show (overrides)", 10, 300, 50,
+                                                         key=f"ovr_rows_{selected}")
+                                    st.dataframe(
+                                        ovr_view[cols].head(max_show),
+                                        height=260,
+                                        use_container_width=True,
+                                    )
+                                else:
+                                    st.warning("Overrides file exists, but has no source_row_id column.")
+                            else:
+                                st.caption("Current overrides list: empty")
+
+
+                            def _frag_local(s: str, n: int = 120) -> str:
+                                s = str(s)
+                                return s[:n] + ("…" if len(s) > n else "")
+
+
+                            queue["text_frag"] = queue["text_raw"].astype(str).map(_frag_local)
+
+                            options = queue.apply(
+                                lambda r: f"#{int(r['queue_pos'])}  id={int(r['source_row_id'])}  "
+                                          f"{r['target']}→{r['pred']}  |abs|={float(r['abs_score']):.3f}  "
+                                          f"{r['text_frag']}",
+                                axis=1,
+                            ).tolist()
+
+                            sel = st.selectbox(
+                                "Pick row from current Top-errors queue",
+                                options,
+                                index=0,
+                                key=f"remap_pick_{selected}",
+                            )
+
+                            sel_idx = options.index(sel)
+                            row = queue.iloc[sel_idx]
+
+                            chosen_sid = int(row["source_row_id"])
+                            old_label = str(row["target"])
+                            pred_label = str(row["pred"])
+                            score = float(row.get("abs_score", 0.0))
+
+                            st.write({"queue_pos": int(row["queue_pos"]), "source_row_id": chosen_sid,
+                                      "old_label": old_label, "pred": pred_label, "abs_score": score})
+
+                            st.text_area("Text (raw)", value=str(row.get("text_raw", "")), height=160,
+                                         key=f"remap_raw_{selected}")
+                            if "text_clean" in row:
+                                st.text_area("Text (clean)", value=str(row.get("text_clean", "")), height=160,
+                                             key=f"remap_clean_{selected}")
+
+                            action = st.radio(
+                                "Remap action",
+                                ["Set label = predicted", "Flip label", "Custom label", "Skip"],
+                                index=0,
+                                key=f"remap_action_{selected}",
+                            )
+
+                            new_label = old_label
+                            if action == "Set label = predicted":
+                                new_label = pred_label
+                            elif action == "Flip label":
+                                new_label = "positive" if old_label == "negative" else "negative"
+                            elif action == "Custom label":
+                                new_label = st.selectbox("New label", ["positive", "negative"], index=0,
+                                                         key=f"remap_custom_{selected}")
+
+                            note = st.text_input("Note (optional)", value="", key=f"remap_note_{selected}")
+
+                            c1, c2 = st.columns(2)
+                            if c1.button("Save override", key=f"remap_save_{selected}"):
+                                if action == "Skip":
+                                    st.info("Skipped.")
+                                else:
+                                    ovr_path.parent.mkdir(parents=True, exist_ok=True)
+
+                                    cols = ["source_row_id", "old_target", "new_target", "note", "model", "abs_score"]
+                                    if ovr_path.exists():
+                                        try:
+                                            ovr = pd.read_csv(ovr_path)
+                                        except Exception:
+                                            ovr = pd.DataFrame(columns=cols)
+                                    else:
+                                        ovr = pd.DataFrame(columns=cols)
+
+                                    ovr["source_row_id"] = pd.to_numeric(
+                                        ovr.get("source_row_id", pd.Series([], dtype=int)), errors="coerce"
+                                    )
+                                    ovr = ovr[ovr["source_row_id"].fillna(-1).astype(int) != int(chosen_sid)]
+
+                                    new_row = {
+                                        "source_row_id": int(chosen_sid),
+                                        "old_target": old_label,
+                                        "new_target": new_label,
+                                        "note": note,
+                                        "model": selected,
+                                        "abs_score": score,
+                                    }
+                                    ovr = pd.concat([ovr, pd.DataFrame([new_row])], ignore_index=True)
+                                    ovr.to_csv(ovr_path, index=False, encoding="utf-8")
+                                    st.success(f"Saved override: {chosen_sid} -> {new_label}")
+
+                            if c2.button("Rebuild prepared + Retrain now", key=f"remap_retrain_{selected}"):
+                                with st.spinner("Rebuilding prepared dataset and training..."):
+                                    # rebuild will switch cache because dataset_sig includes overrides hash
+                                    run_train_all(DATA_PATH, dataset_config_path=DATASET_CONFIG_PATH, test_size=0.2,
+                                                  seed=42)
+                                st.success("Done. Re-open Model quality to see updated errors/metrics.")
+                                st.cache_data.clear()
+                                st.rerun()
                 else:
                     st.info(f"No errors file for this model yet: {errors_path.name}")
 

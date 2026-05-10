@@ -18,7 +18,7 @@ from app.common.prepared_data import (
     load_prepared_dataset,
 )
 from app.ml.model_specs import SPECS, build_pipeline
-from app.ml.train import train_all_from_csv
+from app.ml.train import train_all_from_prepared
 
 ROOT = Path(__file__).resolve().parents[2]
 MODELS_DIR = ROOT / "models"
@@ -53,19 +53,10 @@ def run_train_all(
     """
     Train all model specs using *prepared* (cleaned) dataset.
 
-    - Uses app/common/prepared_data.py to apply cleaning ONCE and cache it.
-    - Delegates actual training/metrics/artifacts writing to train_all_from_csv(...).
+    - Delegates actual training/metrics/artifacts writing to train_all_from_prepared(...).
     """
     prep_csv = _ensure_prepared(raw_csv_path, dataset_config_path, cleaning_config_path)
-    df_p = load_prepared_dataset(prep_csv)
-
-    # train_all_from_csv expects columns: text, target
-    df_train = df_p[["text_clean", "target"]].rename(columns={"text_clean": "text"})
-
-    DEFAULT_PREP_TRAIN_CSV.parent.mkdir(exist_ok=True)
-    df_train.to_csv(DEFAULT_PREP_TRAIN_CSV, index=False, encoding="utf-8")
-
-    return train_all_from_csv(DEFAULT_PREP_TRAIN_CSV, test_size=test_size, seed=seed)
+    return train_all_from_prepared(prep_csv, test_size=test_size, seed=seed)
 
 
 def run_cv_models(
