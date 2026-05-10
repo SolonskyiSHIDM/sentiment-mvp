@@ -22,6 +22,7 @@ from app.common.dataset_io import (
     label_overrides_path,
 )
 from app.ml.workflows import run_train_all, run_cv_models, set_active_best_by_cv
+from app.ml.label_qa import build_oof_label_queue
 from app.common.prepared_data import (
     build_prepared_dataset,
     prepared_exists,
@@ -845,6 +846,35 @@ with tab3:
                 # Errors
                 st.markdown("<hr/>", unsafe_allow_html=True)
                 st.markdown("#### Top confident errors")
+
+                holdout_errors_path = errors_path  # what registry points to
+
+                queue_kind = st.selectbox(
+                    "Error queue",
+                    ["Holdout errors (test split)", "OOF label-QA (cross-val)"],
+                    index=0,
+                    key=f"queue_kind_{selected}",
+                )
+
+                if queue_kind.startswith("OOF"):
+                    oof_path = ROOT / "models" / f"oof_errors_{selected}.csv"
+                    cA, cB = st.columns([1, 2])
+
+                    with cA:
+                        if st.button("Build OOF queue", use_container_width=True, key=f"build_oof_{selected}"):
+                            with st.spinner("Building OOF queue..."):
+                                # requires app/ml/label_qa.py + import build_oof_label_queue
+                                build_oof_label_queue(DATA_PATH, model_name=selected, n_splits=5, seed=42)
+                            st.success("OOF queue built.")
+                            st.cache_data.clear()
+                            st.rerun()
+
+                    with cB:
+                        st.caption(f"OOF path: {oof_path} | exists={oof_path.exists()}")
+
+                    errors_path = oof_path  # переключаем источник ошибок
+                else:
+                    errors_path = holdout_errors_path
 
                 if errors_path.exists():
                     err = pd.read_csv(errors_path)
