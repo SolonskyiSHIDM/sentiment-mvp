@@ -1,5 +1,9 @@
 import json
+import re
 from pathlib import Path
+import hashlib
+import difflib
+import html
 
 import numpy as np
 import pandas as pd
@@ -10,8 +14,15 @@ from sklearn.model_selection import train_test_split
 from sklearn.metrics import roc_curve, precision_recall_curve, auc, ConfusionMatrixDisplay
 
 from app.ml.predict import load_model, predict_one
-from app.common.text_clean import clean_text
+from app.common.text_clean import clean_text, load_cleaning_config, save_cleaning_config, CLEANING_CONFIG_PATH
 from app.common.dataset_io import load_dataset_config, save_dataset_config, standardize_df
+from app.ml.workflows import run_train_all, run_cv_models, set_active_best_by_cv
+from app.common.prepared_data import (
+    build_prepared_dataset,
+    prepared_exists,
+    get_current_prepared_paths,
+    load_prepared_dataset,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA_PATH = ROOT / "data" / "review-data.csv"
@@ -197,6 +208,84 @@ def make_confusion_matrix_fig(cm: np.ndarray, labels: list[str], small: bool = T
     fig.tight_layout()
     return fig
 
+def _guess_idx(values, keywords):
+    for kw in keywords:
+        for i, v in enumerate(values):
+            if kw in str(v).strip().lower():
+                return i
+    return None
+
+
+def _frag(s: str, n: int = 180) -> str:
+    s = str(s)
+    return s[:n] + ("…" if len(s) > n else "")
+
+_WS_SPLIT = re.compile(r"(\s+)")  # сохраняем пробелы как токены
+
+def _dual_highlight_html(raw: str, clean: str, mode: str = "word") -> tuple[str, str]:
+    """
+    Returns (raw_html, clean_html).
+
+    mode:
+      - "word"     : split by words (fast, but whitespace changes are invisible)
+      - "char"     : per-character (shows whitespace, slow on long texts)
+      - "token_ws" : tokens with whitespace preserved (best for whitespace rules)
+    """
+    raw = str(raw or "")
+    clean = str(clean or "")
+
+    if mode == "char":
+        a = list(raw)
+        b = list(clean)
+        joiner = ""
+    elif mode == "token_ws":
+        a = [t for t in _WS_SPLIT.split(raw) if t != ""]
+        b = [t for t in _WS_SPLIT.split(clean) if t != ""]
+        joiner = ""  # уже включаем пробелы токенами
+    else:  # "word"
+        a = raw.split()
+        b = clean.split()
+        joiner = " "
+
+    sm = difflib.SequenceMatcher(a=a, b=b)
+
+    def wrap_bg(text: str, color: str) -> str:
+        return (
+            "<span style='background:{c}; padding:1px 2px; border-radius:3px;'>"
+            "{t}</span>"
+        ).format(c=color, t=html.escape(text))
+
+    raw_out: list[str] = []
+    clean_out: list[str] = []
+
+    for op, i1, i2, j1, j2 in sm.get_opcodes():
+        if op == "equal":
+            raw_out.extend(html.escape(x) for x in a[i1:i2])
+            clean_out.extend(html.escape(x) for x in b[j1:j2])
+        elif op == "delete":
+            raw_out.extend(wrap_bg(x, "#ffcccc") for x in a[i1:i2])     # deletions in RAW
+        elif op == "insert":
+            clean_out.extend(wrap_bg(x, "#ccffcc") for x in b[j1:j2])   # insertions in CLEAN
+        elif op == "replace":
+            raw_out.extend(wrap_bg(x, "#fff2cc") for x in a[i1:i2])     # replace in RAW
+            clean_out.extend(wrap_bg(x, "#fff2cc") for x in b[j1:j2])   # replace in CLEAN
+
+    raw_html = joiner.join(raw_out)
+    clean_html = joiner.join(clean_out)
+
+    raw_html = "<div style='white-space:pre-wrap; line-height:1.6; font-size:14px'>{}</div>".format(raw_html)
+    clean_html = "<div style='white-space:pre-wrap; line-height:1.6; font-size:14px'>{}</div>".format(clean_html)
+    return raw_html, clean_html
+
+
+def _scroll_box(html_body: str, height_px: int = 240) -> str:
+    return (
+        "<div style='border:1px solid #eee; border-radius:6px; padding:10px; "
+        "max-height:{h}px; overflow:auto; background:#fff;'>"
+        "{body}</div>"
+    ).format(h=height_px, body=html_body)
+
+
 # ---------- tabs ----------
 tab1, tab2, tab3, tab4 = st.tabs(["Predict", "Dataset audit", "Model quality", "Model comparison"])
 
@@ -282,100 +371,387 @@ with tab1:
 
 # ===================== Dataset audit =====================
 with tab2:
-    uploaded = st.file_uploader("Upload CSV dataset", type=["csv"])
-    if uploaded is not None:
-        DATA_PATH.parent.mkdir(exist_ok=True)
-        DATA_PATH.write_bytes(uploaded.getvalue())
-        st.success(f"Saved dataset to: {DATA_PATH}")
-        st.cache_data.clear()
-        st.rerun()
-
     st.subheader("Dataset audit")
-    with st.expander("Dataset settings (mapping)"):
-        if not DATA_PATH.exists():
-            st.info("Upload dataset to data/review-data.csv to configure mapping.")
-        else:
-            df_raw = load_dataset_raw(DATA_PATH)
-            cfg = load_dataset_config(DATASET_CONFIG_PATH)
 
-            cols = list(df_raw.columns)
-            text_col = st.selectbox("Text column", cols, index=cols.index(cfg.get("text_col", cols[0])) if cfg.get("text_col") in cols else 0)
-            label_col = st.selectbox("Label column", cols, index=cols.index(cfg.get("label_col", cols[0])) if cfg.get("label_col") in cols else 0)
+    # --- Upload dataset (robust, no infinite rerun) ---
+    uploaded = st.file_uploader("Upload CSV dataset", type=["csv"], key="dataset_uploader")
+    if uploaded is not None:
+        data = uploaded.getvalue()
+        sig = f"{uploaded.name}:{len(data)}:{hashlib.md5(data).hexdigest()}"
+        prev_sig = st.session_state.get("dataset_upload_sig")
 
-            # show unique label values (limited)
-            uniq = df_raw[label_col].dropna().astype(str).value_counts().head(30).index.tolist()
-            if len(uniq) < 2:
-                st.warning("Need at least 2 unique label values to map.")
-            else:
-                pos_val = st.selectbox("Value treated as POSITIVE", uniq, index=0)
-                neg_val = st.selectbox("Value treated as NEGATIVE", uniq, index=1 if len(uniq) > 1 else 0)
+        # Write if it's a new file OR the target file doesn't exist yet.
+        if (prev_sig != sig) or (not DATA_PATH.exists()):
+            DATA_PATH.parent.mkdir(exist_ok=True)
+            DATA_PATH.write_bytes(data)
+            st.session_state["dataset_upload_sig"] = sig
+            st.cache_data.clear()
+            st.success(f"Saved dataset to: {DATA_PATH}")
 
-                if pos_val == neg_val:
-                    st.error("Positive and negative values must be different.")
-                else:
-                    if st.button("Save mapping"):
-                        new_cfg = {
-                            "text_col": text_col,
-                            "label_col": label_col,
-                            "positive_values": [pos_val],
-                            "negative_values": [neg_val],
-                        }
-                        save_dataset_config(new_cfg, DATASET_CONFIG_PATH)
-                        st.success("Saved config/dataset.json. Re-run training to apply.")
-                        st.cache_data.clear()
-                        st.rerun()
+    st.caption(
+        f"Dataset path: {DATA_PATH} | exists={DATA_PATH.exists()} | "
+        f"size={(DATA_PATH.stat().st_size if DATA_PATH.exists() else '—')} bytes"
+    )
+    st.code(str(DATA_PATH.resolve()))
 
     if not DATA_PATH.exists():
-        st.info("Put dataset at: data/review-data.csv")
-    else:
-        df = load_dataset_std(DATA_PATH, _cfg_mtime())
+        st.info("Upload dataset to enable mapping, cleaning, training and audit.")
+        st.stop()
 
-        if not {"text", "target"}.issubset(df.columns):
-            st.warning("Dataset must contain columns: text, target")
+    # ------------------ helpers for label defaults ------------------
+    def _norm_label(v) -> str:
+        return str(v).strip().lower()
+
+    def _guess_idx(values, keywords):
+        values_norm = [_norm_label(v) for v in values]
+        for kw in keywords:
+            kw = kw.lower()
+            for i, v in enumerate(values_norm):
+                if kw == v or kw in v:
+                    return i
+        return None
+
+    def _pick_from_cfg(values, cfg_list):
+        values_norm = [_norm_label(v) for v in values]
+        for cand in (cfg_list or []):
+            c = _norm_label(cand)
+            if c in values_norm:
+                return values_norm.index(c)
+        return None
+
+    # =========================================================
+    # 2) Mapping (dataset settings)
+    # =========================================================
+    with st.expander("Dataset settings (mapping)", expanded=False):
+        df_raw = load_dataset_raw(DATA_PATH)
+
+        try:
+            cfg = load_dataset_config(DATASET_CONFIG_PATH)
+        except Exception:
+            cfg = {}
+
+        cols = list(df_raw.columns)
+        if not cols:
+            st.error("Dataset has no columns.")
+            st.stop()
+
+        def _safe_index(value, options):
+            return options.index(value) if value in options else 0
+
+        text_col = st.selectbox("Text column", cols, index=_safe_index(cfg.get("text_col"), cols))
+        label_col = st.selectbox("Label column", cols, index=_safe_index(cfg.get("label_col"), cols))
+
+        uniq = (
+            df_raw[label_col]
+            .dropna()
+            .astype(str)
+            .value_counts()
+            .head(30)
+            .index
+            .tolist()
+        )
+
+        if len(uniq) < 2:
+            st.warning("Need at least 2 unique label values to map.")
         else:
-            neg_count = int((df["target"] == "negative").sum())
-            pos_count = int((df["target"] == "positive").sum())
-            dups = int(df["text"].duplicated().sum())
-            lens = df["text"].astype(str).map(lambda s: len(s.split()))
+            # Prefer values from existing config, if they match current uniq list
+            pos_idx = _pick_from_cfg(uniq, cfg.get("positive_values"))
+            neg_idx = _pick_from_cfg(uniq, cfg.get("negative_values"))
 
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Rows", len(df))
-            m2.metric("Negative", neg_count)
-            m3.metric("Positive", pos_count)
-            m4.metric("Duplicates", dups)
+            # Otherwise try keyword guessing
+            if pos_idx is None:
+                pos_idx = _guess_idx(uniq, ["positive", "pos", "1", "true", "yes"])
+            if neg_idx is None:
+                neg_idx = _guess_idx(uniq, ["negative", "neg", "0", "false", "no"])
 
-            st.markdown("<hr/>", unsafe_allow_html=True)
+            # Fallback: pick first two distinct values
+            if pos_idx is None:
+                pos_idx = 0
+            if neg_idx is None:
+                neg_idx = 1 if len(uniq) > 1 else 0
+            if pos_idx == neg_idx and len(uniq) > 1:
+                neg_idx = 1 if pos_idx == 0 else 0
 
-            col1, col2 = st.columns(2)
+            st.caption("Mapping will be applied only after you click “Save mapping”.")
 
-            with col1:
-                st.markdown("#### Label distribution")
-                st.bar_chart(df["target"].value_counts())
+            pos_val = st.selectbox("Value treated as POSITIVE", uniq, index=pos_idx)
+            neg_val = st.selectbox("Value treated as NEGATIVE", uniq, index=neg_idx)
 
-            with col2:
-                st.markdown("#### Text length (words)")
-                binned = word_count_bins(lens)
-                st.bar_chart(binned)
-
-            st.markdown("#### Word count summary")
-            st.write(
-                {
-                    "median": int(lens.median()),
-                    "p25": int(lens.quantile(0.25)),
-                    "p75": int(lens.quantile(0.75)),
-                    "p95": int(lens.quantile(0.95)),
-                }
-            )
-
-            with st.expander("Preview cleaned samples"):
-                prev = pd.DataFrame(
-                    {
-                        "raw": df["text"].astype(str).head(10),
-                        "clean": df["text"].astype(str).head(10).map(clean_text),
-                        "target": df["target"].head(10),
+            if pos_val == neg_val:
+                st.error("Positive and negative values must be different.")
+            else:
+                if st.button("Save mapping"):
+                    new_cfg = {
+                        "text_col": text_col,
+                        "label_col": label_col,
+                        "positive_values": [pos_val],
+                        "negative_values": [neg_val],
                     }
+                    save_dataset_config(new_cfg, DATASET_CONFIG_PATH)
+                    st.success("Saved config/dataset.json. Training and standardized audit are now available.")
+                    st.cache_data.clear()
+                    st.rerun()
+
+    # =========================================================
+    # 2b) Cleaning settings (creates config/cleaning.json on first open)
+    # =========================================================
+    with st.expander("Cleaning settings", expanded=False):
+        cfgc = load_cleaning_config()
+
+        c1, c2, c3 = st.columns(3)
+        replace_nbsp = c1.checkbox("Replace NBSP", value=bool(cfgc.get("replace_nbsp", True)))
+        strip_html = c2.checkbox("Strip HTML", value=bool(cfgc.get("strip_html", True)))
+        remove_urls = c3.checkbox("Remove URLs", value=bool(cfgc.get("remove_urls", True)))
+
+        c4, c5, c6 = st.columns(3)
+        lowercase = c4.checkbox("Lowercase", value=bool(cfgc.get("lowercase", False)))
+        normalize_ws = c5.checkbox("Normalize whitespace", value=bool(cfgc.get("normalize_whitespace", True)))
+
+        decode_entities = c6.checkbox("Decode HTML entities (&quot;)",
+                                      value=bool(cfgc.get("decode_html_entities", True)))
+        c7, c8, c9 = st.columns(3)
+        remove_dates = c7.checkbox("Remove dates (dd.mm.yyyy etc.)", value=bool(cfgc.get("remove_dates", False)))
+
+        tokens_default = "\n".join(cfgc.get("remove_ui_tail_tokens", []) or [])
+        tokens_text = st.text_area(
+            "UI tail tokens (one per line)",
+            value=tokens_default,
+            height=120,
+            help="Напр.: розгорнути, згорнути … (буде видалено з кінця тексту)",
+        )
+        tokens = [t.strip() for t in tokens_text.splitlines() if t.strip()]
+
+        if st.button("Save cleaning config"):
+            new_cfgc = {
+                "replace_nbsp": replace_nbsp,
+                "strip_html": strip_html,
+                "remove_urls": remove_urls,
+                "lowercase": lowercase,
+                "normalize_whitespace": normalize_ws,
+                "remove_ui_tail_tokens": tokens,
+                "decode_html_entities": decode_entities,
+                "remove_dates": remove_dates,
+            }
+            save_cleaning_config(new_cfgc)
+            st.success("Saved config/cleaning.json. Re-run training to apply.")
+            st.cache_data.clear()
+            st.rerun()
+
+    # =========================================================
+    # 3) Training / Experiments (only if mapping is saved)
+    # =========================================================
+    with st.expander("Training / Experiments", expanded=False):
+        if not DATASET_CONFIG_PATH.exists():
+            st.warning("Save dataset mapping first (dataset.json), then training will be available.")
+        else:
+            c1, c2, c3 = st.columns(3)
+
+            if c1.button("Train models"):
+                try:
+                    with st.spinner("Training models..."):
+                        run_train_all(DATA_PATH, dataset_config_path=DATASET_CONFIG_PATH, test_size=0.2, seed=42)
+                    st.success("Training complete. registry.json updated.")
+                    st.cache_data.clear()
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Training failed: {e}")
+
+            if c2.button("Run CV (all models)"):
+                try:
+                    with st.spinner("Running cross-validation..."):
+                        run_cv_models(DATA_PATH, dataset_config_path=DATASET_CONFIG_PATH, n_splits=5, seed=42)
+                    st.success("CV complete. cv_registry.json updated.")
+                    st.cache_data.clear()
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"CV failed: {e}")
+
+            if c3.button("Set active = best by CV"):
+                try:
+                    best = set_active_best_by_cv()
+                    st.success(f"Active model set to: {best}. Restart API (uvicorn) to apply.")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Failed to set active model: {e}")
+
+    # =========================================================
+    # 4) Dataset audit (standardized)
+    # =========================================================
+    if not DATASET_CONFIG_PATH.exists():
+        st.info("Save dataset mapping to run standardized audit.")
+        st.stop()
+
+    df = load_dataset_std(DATA_PATH, _cfg_mtime())
+    if not {"text", "target"}.issubset(df.columns):
+        st.warning("Standardized dataset must contain columns: text, target")
+        st.stop()
+
+    neg_count = int((df["target"] == "negative").sum())
+    pos_count = int((df["target"] == "positive").sum())
+    dups = int(df["text"].duplicated().sum())
+    lens = df["text"].astype(str).map(lambda s: len(s.split()))
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Rows", len(df))
+    m2.metric("Negative", neg_count)
+    m3.metric("Positive", pos_count)
+    m4.metric("Duplicates", dups)
+
+    st.markdown("<hr/>", unsafe_allow_html=True)
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        st.markdown("#### Label distribution")
+        st.bar_chart(df["target"].value_counts())
+
+    with col2:
+        st.markdown("#### Text length (words)")
+        binned = word_count_bins(lens)
+        st.bar_chart(binned)
+
+    st.markdown("#### Word count summary")
+    st.write(
+        {
+            "median": int(lens.median()),
+            "p25": int(lens.quantile(0.25)),
+            "p75": int(lens.quantile(0.75)),
+            "p95": int(lens.quantile(0.95)),
+        }
+    )
+
+    with st.expander("Prepared dataset (apply cleaning once)", expanded=False):
+        if not DATASET_CONFIG_PATH.exists():
+            st.warning("Save dataset mapping first.")
+        else:
+            exists = prepared_exists(DATA_PATH, DATASET_CONFIG_PATH, CLEANING_CONFIG_PATH)
+            p_csv, p_rep = get_current_prepared_paths(DATA_PATH, DATASET_CONFIG_PATH, CLEANING_CONFIG_PATH)
+
+            st.caption(f"Prepared exists: {exists}")
+            st.code(str(p_csv))
+
+            if st.button("Apply cleaning (build prepared dataset)"):
+                with st.spinner("Applying cleaning to dataset..."):
+                    res = build_prepared_dataset(DATA_PATH, DATASET_CONFIG_PATH, CLEANING_CONFIG_PATH)
+                st.success(f"Prepared: {res.changed_rows}/{res.total_rows} rows changed.")
+                st.cache_data.clear()
+                st.rerun()
+
+            if p_csv.exists() and p_rep.exists():
+                rep = json.loads(p_rep.read_text(encoding="utf-8"))
+                st.markdown("#### Rule hits")
+                st.dataframe(
+                    pd.DataFrame(
+                        [{"rule": k, "count": v} for k, v in rep.get("rule_hits", {}).items()]
+                    ),
+                    height=220,
                 )
-                st.dataframe(prev, use_container_width=True, height=320)
+
+                # df_p = load_prepared_dataset(p_csv)
+                df_p = load_prepared_dataset(p_csv).reset_index(drop=False).rename(columns={"index": "row_id"})
+
+                # -------- Rule hits (с % от датасета) --------
+                rule_hits = rep.get("rule_hits", {}) or {}
+                rh_df = pd.DataFrame([{"rule": k, "count": int(v)} for k, v in rule_hits.items()])
+                if not rh_df.empty:
+                    rh_df["pct"] = (rh_df["count"] / len(df_p) * 100.0).round(2)
+                    st.markdown("#### Rule hits")
+                    st.dataframe(rh_df, height=220, use_container_width=True)
+                else:
+                    st.markdown("#### Rule hits")
+                    st.info("No rule hits recorded.")
+
+                # -------- Filters / mode --------
+                all_rules = rh_df["rule"].tolist() if not rh_df.empty else []
+
+                mode = st.selectbox(
+                    "Rows to show",
+                    ["Only affected (changed=True)", "All rows"],
+                    index=0,
+                    key="prep_mode",
+                )
+
+                rule_filter = st.multiselect(
+                    "Filter by rule (optional)",
+                    options=all_rules,
+                    default=[],
+                    help="Show rows where at least one selected rule fired",
+                    key="prep_rule_filter",
+                )
+
+                df_show = df_p
+                if mode.startswith("Only affected"):
+                    df_show = df_show[df_show["changed"]]
+
+                if rule_filter:
+                    def _has_any_rule(s: str) -> bool:
+                        if not isinstance(s, str) or not s:
+                            return False
+                        parts = s.split("|")
+                        return any(r in parts for r in rule_filter)
+
+
+                    df_show = df_show[df_show["applied_rules"].apply(_has_any_rule)]
+
+                st.caption(f"Showing {len(df_show)} of {len(df_p)} rows")
+
+                # -------- Compact table (raw only) --------
+                view = df_show.copy()
+                view["raw_frag"] = view["text_raw"].map(_frag)  # helper is defined выше
+
+                st.markdown("#### Affected samples")
+                st.dataframe(
+                    view[["row_id", "target", "applied_rules", "raw_frag"]].head(300),
+                    height=520,
+                    use_container_width=True,
+                )
+
+                # -------- Inspector --------
+                st.markdown("#### Inspect row (full text)")
+                if len(df_show) == 0:
+                    st.info("No rows match the current filters.")
+                else:
+                    row_ids = df_show["row_id"].head(300).tolist()
+                    selected_id = st.selectbox("Row id", options=row_ids, index=0, key="prep_row_id")
+
+                    row = df_p.loc[df_p["row_id"] == selected_id].iloc[0]
+                    rules = [r for r in str(row["applied_rules"]).split("|") if r]
+
+                    st.write("Applied rules:", rules if rules else "—")
+
+                    raw_txt = str(row["text_raw"])
+                    clean_txt = str(row["text_clean"])
+
+                    st.text_area("Raw", value=raw_txt, height=180, key="prep_raw")
+                    st.text_area("Clean", value=clean_txt, height=180, key="prep_clean")
+
+                    show_hl = st.checkbox("Highlight changes in Raw/Clean", value=True)
+
+                    limit = st.number_input(
+                        "Highlight limit (chars, 0 = full)",
+                        min_value=0, max_value=20000,
+                        value=8000, step=500
+                    )
+
+                    mode = st.selectbox("Highlight mode", ["word", "char"], index=0)
+
+                    if show_hl:
+                        r0 = raw_txt if limit == 0 else raw_txt[:limit]
+                        c0 = clean_txt if limit == 0 else clean_txt[:limit]
+
+                        raw_html, clean_html = _dual_highlight_html(r0, c0, mode=mode)
+
+                        colA, colB = st.columns(2)
+                        with colA:
+                            st.markdown("**Raw (highlighted)**")
+                            st.markdown(_scroll_box(raw_html, 260), unsafe_allow_html=True)
+                        with colB:
+                            st.markdown("**Clean (highlighted)**")
+                            st.markdown(_scroll_box(clean_html, 260), unsafe_allow_html=True)
+
+                        if limit != 0 and (len(raw_txt) > limit or len(clean_txt) > limit):
+                            st.caption(
+                                "Text was truncated for highlighting. Set limit=0 to render full (may be slower).")
 
 # ===================== Model quality =====================
 with tab3:

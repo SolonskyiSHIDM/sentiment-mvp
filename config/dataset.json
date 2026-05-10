@@ -2,21 +2,9 @@
   "text_col": "text",
   "label_col": "target",
   "positive_values": [
-    "positive",
-    "pos",
-    "1",
-    1,
-    true,
-    "true",
-    "yes"
+    "positive"
   ],
   "negative_values": [
-    "negative",
-    "neg",
-    "0",
-    0,
-    false,
-    "false",
-    "no"
+    "negative"
   ]
 }

@@ -16,6 +16,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "negative_values": ["negative", "neg", "0", 0, False, "false", "no"],
 }
 
+
 def load_dataset_config(path: Path = DATASET_CONFIG_PATH) -> Dict[str, Any]:
     if not path.exists():
         # create default on first run
@@ -24,14 +25,17 @@ def load_dataset_config(path: Path = DATASET_CONFIG_PATH) -> Dict[str, Any]:
         return dict(DEFAULT_CONFIG)
     return json.loads(path.read_text(encoding="utf-8"))
 
+
 def save_dataset_config(cfg: Dict[str, Any], path: Path = DATASET_CONFIG_PATH) -> None:
     path.parent.mkdir(exist_ok=True)
     path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
 
 def _norm(v: Any) -> str:
     if v is None or (isinstance(v, float) and pd.isna(v)):
         return ""
     return str(v).strip().lower()
+
 
 def standardize_df(df: pd.DataFrame, cfg: Dict[str, Any]) -> pd.DataFrame:
     text_col = cfg.get("text_col", "text")
@@ -78,9 +82,13 @@ def standardize_df(df: pd.DataFrame, cfg: Dict[str, Any]) -> pd.DataFrame:
     # If mapping produced something unexpected, it's a config error.
     uniq = sorted(out["target"].unique().tolist())
     if set(uniq) != {"negative", "positive"}:
-        raise ValueError(f"After mapping, expected exactly 2 classes {{negative, positive}}, got: {uniq}. Check dataset.json mapping.")
+        raise ValueError(
+            f"After mapping, expected exactly 2 classes {{negative, positive}}, got: {uniq}. "
+            "Check dataset.json mapping."
+        )
 
     return out.reset_index(drop=True)
+
 
 def load_and_standardize_csv(csv_path: Path, cfg_path: Path = DATASET_CONFIG_PATH) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     cfg = load_dataset_config(cfg_path)
