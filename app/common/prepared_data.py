@@ -86,12 +86,6 @@ def clean_text_with_trace(s: str, cfg: Dict[str, Any], tail_re: re.Pattern | Non
             rules.append("replace_nbsp")
             s = s2
 
-    if cfg.get("strip_html", True):
-        s2 = _HTML_RE.sub(" ", s)
-        if s2 != s:
-            rules.append("strip_html")
-            s = s2
-
     if cfg.get("decode_html_entities", True):
         s2 = s
         for _ in range(2):
@@ -101,6 +95,13 @@ def clean_text_with_trace(s: str, cfg: Dict[str, Any], tail_re: re.Pattern | Non
             s2 = t
         if s2 != s:
             rules.append("decode_html_entities")
+            s = s2
+
+
+    if cfg.get("strip_html", True):
+        s2 = _HTML_RE.sub(" ", s)
+        if s2 != s:
+            rules.append("strip_html")
             s = s2
 
     if cfg.get("remove_urls", True):
